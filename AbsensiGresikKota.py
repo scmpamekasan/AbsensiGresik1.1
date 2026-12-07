@@ -8,6 +8,9 @@ from io import BytesIO
 from PIL import Image
 import math
 import pytz
+import json
+import urllib.request
+import urllib.parse
 
 # Proteksi impor untuk streamlit-js-eval
 try:
@@ -55,13 +58,19 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ====================================================
-# 2. KONFIGURASI DATA KANTOR & DATABASE
+# 2. KONFIGURASI DATA KANTOR, GOOGLE SCRIPT & DATABASE
 # ====================================================
 KODE_QR_SAH = "KANTOR_UTAMA_SECRET_KEY_2026"
 
+# TEMPEL URL WEB APP GOOGLE APPS SCRIPT ANDA DI SINI:
+GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxnwHnhRLcysJ11vhnFE1SJYVrVduuQXZ1bo76-YQVwffzXx1IZnXqgICqDqmFaPwN3/exec"
+
+# Samakan dengan SECRET_TOKEN di Google Apps Script (biarkan kosong jika tidak dipakai)
+GOOGLE_SCRIPT_TOKEN = "Icux191184"
+
 # Koordinat Kantor Terbaru
-KANTOR_LATITUDE = -7.182355          
-KANTOR_LONGITUDE = 112.649103
+KANTOR_LATITUDE = -7.258996
+KANTOR_LONGITUDE = 112.6954603
 RADIUS_MAKSIMAL_METER = 150
 
 # Batas Jam Masuk Tepat Waktu (Jam 08:00:00)
@@ -93,7 +102,7 @@ if 'counter_reset' not in st.session_state:
     st.session_state['counter_reset'] = 0
 
 # ====================================================
-# 3. SISTEM DATABASE (SQLITE)
+# 3. SISTEM DATABASE (SQLITE) & BACKUP/RESTORE GOOGLE SHEETS
 # ====================================================
 def inisialisasi_database():
     conn = sqlite3.connect(DB_NAME)
@@ -112,7 +121,7 @@ def inisialisasi_database():
             device_info TEXT
         )
     """)
-    
+
     cursor.execute("PRAGMA table_info(absensi)")
     kolom = [kol[1] for kol in cursor.fetchall()]
     if "device_info" not in kolom:
@@ -127,6 +136,108 @@ def inisialisasi_database():
     conn.close()
 
 inisialisasi_database()
+
+def kirim_ke_google_sheets(payload_dict):
+    if not GOOGLE_SCRIPT_URL or "GANTI_DENGAN_ID" in GOOGLE_SCRIPT_URL:
+        return False
+    try:
+        body_payload = dict(payload_dict)
+        if GOOGLE_SCRIPT_TOKEN:
+            body_payload["token"] = GOOGLE_SCRIPT_TOKEN
+
+        data_bytes = json.dumps(body_payload).encode('utf-8')
+        req = urllib.request.Request(
+            GOOGLE_SCRIPT_URL,
+            data=data_bytes,
+            headers={'Content-Type': 'application/json'},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=10) as response:
+            res_body = response.read().decode('utf-8')
+            res_json = json.loads(res_body)
+            return res_json.get("status") in ("success", "duplicate")
+    except Exception:
+        return False
+
+def restore_dari_google_sheets():
+    """Menarik data dari Google Apps Script (doGet) dan memasukkannya ke SQLite."""
+    if not GOOGLE_SCRIPT_URL or "GANTI_DENGAN_ID" in GOOGLE_SCRIPT_URL:
+        return False, "URL Google Apps Script belum diatur.", 0, 0
+
+    try:
+        params = {}
+        if GOOGLE_SCRIPT_TOKEN:
+            params["token"] = GOOGLE_SCRIPT_TOKEN
+
+        url = GOOGLE_SCRIPT_URL
+        if params:
+            url = f"{GOOGLE_SCRIPT_URL}?{urllib.parse.urlencode(params)}"
+
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as response:
+            raw_body = response.read().decode("utf-8")
+            payload = json.loads(raw_body)
+
+        if payload.get("status") != "success":
+            err_msg = payload.get("message", "Respons tidak valid dari Google Apps Script.")
+            return False, f"Gagal mengambil data: {err_msg}", 0, 0
+
+        records = payload.get("records", [])
+        if not records:
+            return True, "Tidak ada data di Google Spreadsheet untuk di-restore.", 0, 0
+
+        conn = sqlite3.connect(DB_NAME)
+        cursor = conn.cursor()
+
+        diinsert = 0
+        dilewati = 0
+
+        for item in records:
+            tanggal = str(item.get("tanggal", "")).strip()
+            emp_id = str(item.get("id_karyawan", "")).strip()
+            nama = str(item.get("nama", "")).strip()
+            waktu_str = str(item.get("waktu_presensi", "")).strip()
+            koordinat_str = str(item.get("koordinat_gps", "")).strip()
+            status = str(item.get("status", "")).strip()
+            device_info = str(item.get("device_info", "")).strip()
+
+            if not tanggal or not emp_id:
+                dilewati += 1
+                continue
+
+            try:
+                lat = float(item.get("latitude", 0.0) or 0.0)
+            except (ValueError, TypeError):
+                lat = 0.0
+
+            try:
+                lon = float(item.get("longitude", 0.0) or 0.0)
+            except (ValueError, TypeError):
+                lon = 0.0
+
+            try:
+                jarak = float(item.get("jarak_dari_kantor", item.get("jarak", 0.0)) or 0.0)
+            except (ValueError, TypeError):
+                jarak = 0.0
+
+            cursor.execute("""
+                INSERT OR IGNORE INTO absensi
+                (tanggal, id_karyawan, nama, waktu_presensi, koordinat_gps, latitude, longitude, jarak_dari_kantor, status, device_info)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (tanggal, emp_id, nama, waktu_str, koordinat_str, lat, lon, jarak, status, device_info))
+
+            if cursor.rowcount > 0:
+                diinsert += 1
+            else:
+                dilewati += 1
+
+        conn.commit()
+        conn.close()
+
+        return True, f"Restore selesai: {diinsert} data baru ditambahkan, {dilewati} data duplikat/kosong dilewati.", diinsert, dilewati
+
+    except Exception as e:
+        return False, f"Terjadi kesalahan saat restore: {e}", 0, 0
 
 def muat_data_absen():
     conn = sqlite3.connect(DB_NAME)
@@ -158,9 +269,24 @@ def simpan_absen(tanggal, emp_id, nama, waktu_str, koordinat_str, lat, lon, jara
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (tanggal, emp_id, nama, waktu_str, koordinat_str, lat, lon, jarak, status, device_info))
         conn.commit()
-        return True
+
+        # Kirim backup otomatis ke Google Sheets setelah tersimpan di SQLite
+        payload_gsheet = {
+            "tanggal": tanggal,
+            "id_karyawan": emp_id,
+            "nama": nama,
+            "waktu_presensi": waktu_str,
+            "koordinat_gps": koordinat_str,
+            "latitude": lat,
+            "longitude": lon,
+            "jarak": round(jarak, 2),
+            "status": status,
+            "device_info": device_info
+        }
+        gsheet_ok = kirim_ke_google_sheets(payload_gsheet)
+        return True, gsheet_ok
     except sqlite3.IntegrityError:
-        return False
+        return False, False
     finally:
         conn.close()
 
@@ -168,7 +294,7 @@ def simpan_absen(tanggal, emp_id, nama, waktu_str, koordinat_str, lat, lon, jara
 # 4. FUNGSI BANTU
 # ====================================================
 def hitung_jarak_meter(lat1, lon1, lat2, lon2):
-    R = 6371000  
+    R = 6371000
     phi1 = math.radians(lat1)
     phi2 = math.radians(lat2)
     delta_phi = math.radians(lat2 - lat1)
@@ -180,7 +306,7 @@ def hitung_jarak_meter(lat1, lon1, lat2, lon2):
 def proses_gambar_untuk_qr(bytes_data):
     img = Image.open(BytesIO(bytes_data))
     img_np = np.array(img)
-    
+
     if len(img_np.shape) == 3:
         if img_np.shape[2] == 4:
             img_np = cv2.cvtColor(img_np, cv2.COLOR_RGBA2BGR)
@@ -188,12 +314,12 @@ def proses_gambar_untuk_qr(bytes_data):
             img_np = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
     else:
         img_np = cv2.cvtColor(img_np, cv2.COLOR_GRAY2BGR)
-    
+
     h, w = img_np.shape[:2]
     if max(h, w) > 1200:
         scale = 1200 / max(h, w)
         img_np = cv2.resize(img_np, None, fx=scale, fy=scale)
-    
+
     versions = [img_np]
     gray = cv2.cvtColor(img_np, cv2.COLOR_BGR2GRAY)
     versions.append(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
@@ -212,7 +338,7 @@ def scan_qr_code(bytes_data):
 def parsing_device_info(ua_string):
     if not ua_string:
         return "Perangkat Tidak Terdeteksi"
-    
+
     ua_lower = ua_string.lower()
     os_name = "Desktop / PC"
     browser_name = "Browser Lain"
@@ -326,7 +452,7 @@ if 'user_lat' in st.session_state and 'user_lon' in st.session_state:
 if st.session_state.get('boleh_scan', False):
     st.markdown("---")
     st.markdown("### 2️⃣ Pindai QR Code Kantor")
-    
+
     dynamic_camera_key = f"kamera_absen_{st.session_state['counter_reset']}"
     picture = st.camera_input("Arahkan kamera ke QR Code Resmi Kantor", key=dynamic_camera_key)
 
@@ -334,7 +460,7 @@ if st.session_state.get('boleh_scan', False):
         bytes_data = picture.getvalue()
         st.image(bytes_data, caption="Pratinjau Foto Presensi", width=280)
 
-        with st.spinner("Memproses enkripsi dan pemindaian QR..."):
+        with st.spinner("Memproses enkripsi, pemindaian QR, dan sinkronisasi cloud..."):
             data_qr = scan_qr_code(bytes_data)
 
         if data_qr == KODE_QR_SAH:
@@ -343,33 +469,35 @@ if st.session_state.get('boleh_scan', False):
             waktu_str = waktu_sekarang.strftime("%Y-%m-%d %H:%M:%S")
             koordinat_str = f"{user_lat:.6f},{user_lon:.6f}"
             nama_karyawan = KARYAWAN_DATA[emp_id]
-            
+
             info_perangkat = parsing_device_info(user_agent_header)
 
             # Logika Pengecekan Jam Masuk (08:00 WIB)
             waktu_presensi_jam = waktu_sekarang.time()
-            
+
             if waktu_presensi_jam <= BATAS_JAM_MASUK:
                 status_teks = "Terima Kasih Telah Datang Tepat Waktu"
             else:
                 status_teks = "Terlambat"
 
-            # Simpan ke Database (Proteksi dibatasi murni pada 1 orang 1x sehari, HP bebas bergantian)
-            berhasil = simpan_absen(
-                hari_ini, emp_id, nama_karyawan, waktu_str, 
+            # Simpan ke Database SQLite & Backup ke Google Sheets
+            berhasil, gsheet_terkirim = simpan_absen(
+                hari_ini, emp_id, nama_karyawan, waktu_str,
                 koordinat_str, user_lat, user_lon, jarak, status_teks, info_perangkat
             )
 
             if berhasil:
+                info_backup = "☁️ *Backup Google Sheets: Berhasil*" if gsheet_terkirim else "⚠️ *Backup Google Sheets: Gagal/URL Belum Diatur (Tersimpan Lokal)*"
+
                 if waktu_presensi_jam <= BATAS_JAM_MASUK:
-                    st.session_state['notifikasi_sukses'] = f"🎉 **Terima Kasih Telah Datang Tepat Waktu!**\nAbsensi **{nama_karyawan}** berhasil dicatat pada pukul {waktu_sekarang.strftime('%H:%M:%S')} WIB."
+                    st.session_state['notifikasi_sukses'] = f"🎉 **Terima Kasih Telah Datang Tepat Waktu!**\nAbsensi **{nama_karyawan}** berhasil dicatat pada pukul {waktu_sekarang.strftime('%H:%M:%S')} WIB.\n\n{info_backup}"
                 else:
-                    st.session_state['notifikasi_peringatan'] = f"⚠️ **Terlambat!**\nAbsensi **{nama_karyawan}** berhasil dicatat pada pukul {waktu_sekarang.strftime('%H:%M:%S')} WIB (Melewati jam 08:00)."
-                
+                    st.session_state['notifikasi_peringatan'] = f"⚠️ **Terlambat!**\nAbsensi **{nama_karyawan}** berhasil dicatat pada pukul {waktu_sekarang.strftime('%H:%M:%S')} WIB (Melewati jam 08:00).\n\n{info_backup}"
+
                 # Reset State & Refresh Kamera
                 for key in ["user_lat", "user_lon", "gps_accuracy", "boleh_scan"]:
                     st.session_state.pop(key, None)
-                
+
                 st.session_state['counter_reset'] += 1
                 st.rerun()
             else:
@@ -378,7 +506,7 @@ if st.session_state.get('boleh_scan', False):
             st.error("❌ **QR Code Tidak Valid / Tidak Terbaca!** Pastikan posisi tegak lurus, fokus, dan pencahayaan cukup terang.")
 
 # ====================================================
-# 7. PANEL ADMIN (MONITORING & EXPORT)
+# 7. PANEL ADMIN (MONITORING, RESTORE & EXPORT)
 # ====================================================
 st.markdown("---")
 st.markdown("### 📊 Panel Monitoring Absensi Real-time")
@@ -390,36 +518,46 @@ if not df_absen.empty:
 else:
     st.info("📭 Belum ada riwayat data presensi karyawan yang tercatat untuk hari ini.")
 
-st.write("") 
+st.write("")
 
-col1, col2 = st.columns(2)
+col1, col2, col3 = st.columns(3)
 with col1:
     waktu_unduh = datetime.now(TZ_WIB).strftime("%Y%m%d_%H%M%S")
     data_excel = to_excel(df_absen)
     st.download_button(
-        label="📥 Unduh Laporan (Excel)",
+        label="📥 Unduh (Excel)",
         data=data_excel,
         file_name=f"log_absensi_{waktu_unduh}_WIB.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True
     )
-    
+
 with col2:
-    if st.button("🗑️ Reset Semua Log Absensi", type="secondary", use_container_width=True):
+    if st.button("♻️ Restore Sheets", type="secondary", use_container_width=True):
+        with st.spinner("Menarik data dari Google Sheets ke SQLite..."):
+            ok, pesan, jml_baru, jml_lewat = restore_dari_google_sheets()
+        if ok:
+            st.session_state['notifikasi_sukses'] = f"♻️ {pesan}"
+        else:
+            st.session_state['notifikasi_peringatan'] = f"⚠️ {pesan}"
+        st.rerun()
+
+with col3:
+    if st.button("🗑️ Reset Log", type="secondary", use_container_width=True):
         st.session_state['konfirmasi_reset'] = True
 
 if st.session_state.get('konfirmasi_reset', False):
     st.write("")
     st.warning("⚠️ **PERINGATAN:** Tindakan ini bersifat destruktif dan akan menghapus seluruh data riwayat absensi secara permanen.")
-    
+
     input_pass = st.text_input("Masukkan Password Keamanan Admin:", type="password", key="pass_reset_admin")
-    
+
     c_sub1, c_sub2 = st.columns(2)
     with c_sub1:
         if st.button("❌ Batalkan", use_container_width=True, key="btn_batal_reset"):
             st.session_state['konfirmasi_reset'] = False
             st.rerun()
-            
+
     with c_sub2:
         if st.button("🔥 Hapus Permanen Sekarang", type="primary", use_container_width=True, key="btn_eksekusi_reset"):
             if input_pass == "admin123":
@@ -428,7 +566,7 @@ if st.session_state.get('konfirmasi_reset', False):
                 cursor.execute("DELETE FROM absensi")
                 conn.commit()
                 conn.close()
-                
+
                 st.session_state.pop('konfirmasi_reset', None)
                 st.session_state['notifikasi_sukses'] = "🗑️ Seluruh riwayat log absensi berhasil dibersihkan secara permanen!"
                 st.rerun()
